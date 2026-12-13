@@ -1697,7 +1697,7 @@ def safe_code_api(options):
     multi = action in ('multi.list', 'multi.inspect', 'multi.create', 'multi.claim', 'multi.remove')
     remote = 'gateway_target' in options
     if action not in ('list','usage','issue','update','unbind','revoke','delete','settings','set_port','set_origin','set_concurrency','public_status','enable_public','refresh_subscription','install',
-                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website','codex_login_complete','gateway_certificate') and not multi:
+                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website','codex_login_complete','gateway_certificate','binding_probe','binding_save') and not multi:
         raise RuntimeError('未知 Safe Code API 管理操作。')
     entry=pwd.getpwnam(account()['username'])
     if entry.pw_uid==0:raise RuntimeError('工作账户不能是 root。')
@@ -1738,6 +1738,14 @@ def safe_code_api(options):
             return {'installed':False,'enabled':False,
                     'cloudcliConfigured':(Path(entry.pw_dir)/'.config/safe-code/cloudcli-gateway.json').is_file()}
         raise RuntimeError('当前 VPS 尚未安装 Safe Code API 管理服务。')
+    if action == 'binding_probe':
+        status = safe_code_api_admin(command, {'action':'public_status'})
+        if status.get('gatewayRevision', 0) < 124:
+            raise ValueError('当前网关版本过低，请先在「网关设置」更新网关，再生成绑定码。')
+        settings = safe_code_api_admin(command, {'action':'settings'})
+        cert = json.loads(user_files('gateway_certificate', API_STATE).stdout)
+        return {'pin': cert['pin'], 'port': settings['port'],
+                'origins': list(gateway_origin_candidates(settings, options.get('hints')))}
     if action == 'public_status':
         query = options.copy()
         bundled = query.pop('bundledGatewayRevision', None)
@@ -1801,12 +1809,13 @@ def safe_code_api(options):
         options['origin'] = origin
     return safe_code_api_admin(command, options)
 
-def gateway_public_origin(settings, hints):
+def gateway_origin_candidates(settings, hints):
     if settings.get('origin'):
-        return settings['origin']
+        yield settings['origin'].rstrip('/')
+        return
     bind = ipaddress.ip_address(settings['bind'])
     if bind.is_loopback:
-        raise ValueError('此 VPS 网关仅监听回环地址，请在网关设置中填写可从公网访问的 HTTPS 地址。')
+        return
     port = settings['port']
     hints = hints if isinstance(hints, dict) else {}
     resolved = hints.get('resolved')
@@ -1817,6 +1826,7 @@ def gateway_public_origin(settings, hints):
     if isinstance(assigned, list):
         addresses.extend(assigned[:16])
     addresses.append(hints.get('egressIp'))
+    seen = set()
     for candidate in addresses:
         if not isinstance(candidate, str) or '%' in candidate:
             continue
@@ -1824,10 +1834,18 @@ def gateway_public_origin(settings, hints):
             address = ipaddress.ip_address(candidate[1:-1] if candidate.startswith('[') and candidate.endswith(']') else candidate)
         except ValueError:
             continue
-        if address.version == bind.version and address.is_global and not address.is_multicast:
+        if (address.version == bind.version and address.is_global and not address.is_multicast
+                and address not in seen and not getattr(address, 'ipv4_mapped', None)):
+            seen.add(address)
             host = str(address) if address.version == 4 else f'[{address}]'
-            return f'https://{host}:{port}'
-    raise ValueError('未识别到 VPS 的公网 IP。请用 VPS 控制台显示的公网 IP 重新建立 SSH 连接后再创建密钥。')
+            yield f'https://{host}:{port}'
+
+def gateway_public_origin(settings, hints):
+    for origin in gateway_origin_candidates(settings, hints):
+        return origin
+    if ipaddress.ip_address(settings['bind']).is_loopback:
+        raise ValueError('网关仅监听回环地址，暂时无法从公网访问。请检查网关配置后重试。')
+    raise ValueError('未识别到网关的公网地址，请检查服务器公网连接，稍后重新连接并重试。')
 
 def gateway_install_files(options, folder):
     files=options.get('files')

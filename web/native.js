@@ -153,6 +153,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     let publicGatewayError;
     let publicGatewayCreatedAccount;
     let publicGatewayEnabled=false,publicGatewayLoading=false,publicGatewayReachable=false,publicGatewayMissing=false;
+    let bindingOriginWarning='';
     let publicGatewayUpgrade=false,publicGatewayNeedsCloudKey=false,publicGatewayNeedsCloudLogin=false;
     let publicGatewayWebAccountConfigured;
     const minimumGatewayRevision=23;
@@ -333,6 +334,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#switch-server').hidden=true;
       stopConnectionMonitors();
       publicGatewayEnabled=false;publicGatewayReachable=false;publicGatewayLoading=false;publicGatewayMissing=false;
+      bindingOriginWarning='';
       publicGatewayUpgrade=false;publicGatewayNeedsCloudKey=false;publicGatewayNeedsCloudLogin=false;
       publicGatewayWebAccountConfigured=undefined;
       bundledGatewayRevision=minimumGatewayRevision;publicGatewayLegacy=false;
@@ -1175,6 +1177,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         ?'请使用 CloudCLI 网页账号授权，以支持图片、附件、计划模式和桌面工具审批。'
         :'请使用已有的 CloudCLI 网页账号授权，或填入 CloudCLI API Key。';
       if(publicGatewayUpgrade)return '点击「更新网关」将同步已部署的管理网页，升级受管的旧版 CloudCLI，保留账号和 API Key。请等任务空闲后再更新。';
+      if(bindingOriginWarning)return bindingOriginWarning;
       if(publicGatewayEnabled)return '点击「管理网关」创建 API Key，再回到主界面粘贴。';
       if(publicGatewayMissing)return '点击「启用」安装并开放公网网关。首次安装可能需要几分钟。';
       return '点击「启用」开放公网网关。';
@@ -1193,6 +1196,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       footer.hidden=!connectionReady||!nativeServer?.statuses?.account;
       const reachable=Boolean(status);
       if(reachable) {
+        bindingOriginWarning=status.bindingOriginWarning||'';
         publicGatewayMissing=status.installed===false;
         if(Number.isInteger(status.bundledGatewayRevision))bundledGatewayRevision=status.bundledGatewayRevision;
         publicGatewayLegacy=!publicGatewayMissing&&(status.backend!=='cloudcli'||(status.gatewayRevision??0)<minimumGatewayRevision);

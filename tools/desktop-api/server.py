@@ -43,7 +43,7 @@ from realtime_usage import codex_turn_usage, RealtimeUsage, USAGE_FIELDS, unmete
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 123
+GATEWAY_REVISION = 124
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -1212,12 +1212,55 @@ class PublicServer(ThreadingHTTPServer):
             atomic_write(account/IMPORTED_SESSIONS_FILE, json.dumps(imports))
         return {'count': len(imports)}
 
+    def has_directory_identity(self):
+        if (self.root/'gateway-directory'/'registered').is_file() or (self.root/'multi-gateway.sock').is_socket():
+            return True
+        try:
+            return Path('/var/lib/safe-code-mg-connector/identity.json').is_file()
+        except PermissionError:
+            return False
+
+    def require_issue_service(self):
+        if self.config['cloudcli'] is None:
+            raise ValueError(CLOUDCLI_REQUIRED)
+        if self.devices is None or device_service_problem(self.config):
+            raise ValueError('设备服务尚未就绪，请先在网关设置中运行故障修复。')
+
+    def prepare_binding(self, proof, *, creating):
+        if not isinstance(proof, dict):
+            raise ValueError('请先更新 Safe Code 客户端和网关，再重新生成绑定码。')
+        origin = validate_origin(proof.get('origin'))
+        if creating:
+            self.require_issue_service()
+            self.registry.check_issue()
+            # Exercise the real ticket encoder without registering a credential.
+            encode_ticket(origin, certificate_pin(self.root), '')
+        with self.lock:
+            if proof.get('pin') != certificate_pin(self.root) or proof.get('port') != self.server_address[1]:
+                raise ValueError('网关证书或端口已变化，请重新连接网关后重试。')
+            saved = self.public_origin
+            if not saved:
+                url = urlsplit(origin)
+                try:
+                    address = ipaddress.ip_address(url.hostname)
+                except ValueError:
+                    raise ValueError('未识别到网关公网地址，请检查服务器公网连接后重试。') from None
+                if (not address.is_global or address.is_multicast or '%' in url.hostname
+                        or getattr(address, 'ipv4_mapped', None) or (url.port or 443) != self.server_address[1]):
+                    raise ValueError('未能确认网关公网地址，请检查公网连接后重试。')
+                atomic_write(self.root/PUBLIC_ORIGIN, origin)
+            if self.public_origin.rstrip('/') != origin:
+                raise ValueError('公网地址已变化，请重新连接网关后重试。')
+            return {'origin': origin}
+
     def manage(self, request):
         operation = request.get('action')
         if operation == 'public_status':
             status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
                       'gatewayRevision': GATEWAY_REVISION,
                       'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
+            if status['enabled'] and not self.public_origin and self.has_directory_identity():
+                status['bindingOriginMissing'] = True
             if status['enabled'] and request.get('runtime') is True:
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),
@@ -1233,6 +1276,17 @@ class PublicServer(ThreadingHTTPServer):
             return self.manage({'action': 'public_status'})
         if not self.public_enabled:
             raise ValueError(PUBLIC_DISABLED_MESSAGE)
+        if operation in ('multi.create', 'binding_save') and 'gateway_target' not in request:
+            request = request.copy()
+            creating = operation == 'multi.create'
+            try:
+                result = self.prepare_binding(request.pop('binding', None), creating=creating)
+            except (OSError, sqlite3.Error) as error:
+                raise ValueError('网关签发检查未通过，请检查存储和服务状态后重试。未消耗激活次数。') from error
+            except ValueError as error:
+                raise ValueError(f'网关签发检查未通过。{error} 未消耗激活次数。') from error
+            if not creating:
+                return result
         if operation in DIRECTORY or 'gateway_target' in request:
             return self.manage_bound_gateway(request, operation)
         if operation == 'codex_login_complete':
@@ -1301,7 +1355,8 @@ class PublicServer(ThreadingHTTPServer):
             return {'concurrency': concurrency, 'concurrency_text': str(concurrency)}
         if operation == 'set_origin':
             origin = validate_origin(request.get('origin'))
-            atomic_write(self.root/PUBLIC_ORIGIN, origin)
+            with self.lock:
+                atomic_write(self.root/PUBLIC_ORIGIN, origin)
             return self.manage({'action': 'settings'})
         if operation == 'settings':
             bind, port = self.server_address[:2]
@@ -1398,10 +1453,7 @@ class PublicServer(ThreadingHTTPServer):
                         used_projects.add(project_id)
                 settings['project_bindings'] = json.dumps(list(bindings.values()), ensure_ascii=False) if bindings else None
             if operation=='issue':
-                if self.config['cloudcli'] is None:
-                    raise ValueError(CLOUDCLI_REQUIRED)
-                if self.devices is None or device_service_problem(self.config):
-                    raise ValueError('设备服务尚未就绪，请先在网关设置中运行故障修复。')
+                self.require_issue_service()
                 origin = self.public_origin or request.get('origin')
                 if not origin:
                     raise ValueError('无法识别 VPS 的公网 IP，请从 Safe Code 的 SSH 会话创建密钥。')
@@ -1524,12 +1576,19 @@ def validate_origin(origin):
     return origin.rstrip('/')
 
 
+def certificate_pin(root):
+    cert = ssl.PEM_cert_to_DER_cert((root/'cert.pem').read_text())
+    return hashlib.sha256(cert).hexdigest()
+
+
 def make_key(root, origin):
     origin = validate_origin(origin)
-    cert = ssl.PEM_cert_to_DER_cert((root/'cert.pem').read_text())
     key = secrets.token_urlsafe(32)
-    digest = hashlib.sha256(key.encode()).hexdigest()
-    payload = json.dumps({'url':origin, 'pin':hashlib.sha256(cert).hexdigest(), 'key':key},
+    return encode_ticket(origin, certificate_pin(root), key), hashlib.sha256(key.encode()).hexdigest()
+
+
+def encode_ticket(origin, pin, key):
+    payload = json.dumps({'url':origin, 'pin':pin, 'key':key},
                          separators=(',', ':')).encode()
     iv = secrets.token_bytes(16)
     try:
@@ -1541,7 +1600,7 @@ def make_key(root, origin):
         raise ValueError('无法加密接入 Key，请检查 VPS 的 OpenSSL。') from error
     body = iv + cipher
     tag = hmac.digest(TICKET_AUTH_KEY, b'sc2.' + body, 'sha256')
-    return 'sc2.' + base64.urlsafe_b64encode(body + tag).decode().rstrip('='), digest
+    return 'sc2.' + base64.urlsafe_b64encode(body + tag).decode().rstrip('=')
 
 
 def issue(root, origin, output):

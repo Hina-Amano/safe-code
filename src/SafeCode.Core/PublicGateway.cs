@@ -53,6 +53,7 @@ public sealed partial class SshSession
     public async Task<JsonElement> ReadPublicGatewayAsync(bool runtime, CancellationToken ct)
     {
         var status = await RequestGatewayAsync(new { action = "public_status", runtime, bundledGatewayRevision = BundledGatewayRevision.Value }, ct, remember: true);
+        status = await CompleteBindingOriginAsync(status, false, ct);
         var value = JsonNode.Parse(status.GetRawText())!.AsObject();
         gatewayVersion = SampleGatewayVersion(status);
         value["bundledGatewayRevision"] = BundledGatewayRevision.Value;
@@ -166,6 +167,14 @@ public sealed partial class SshSession
             });
         }
         if (action == "refresh_subscription") return await RefreshPublicGatewaySubscriptionAsync(ct);
+        if (action == "multi.create")
+        {
+            try { request["binding"] = await VerifiedBindingAsync(ct); }
+            catch (InvalidOperationException error)
+            {
+                throw new InvalidOperationException(error.Message + " 未消耗激活次数。", error);
+            }
+        }
         if (action is not ("issue" or "refresh_ticket"))
         {
             var result = await RequestGatewayAsync(request, ct);
@@ -224,7 +233,7 @@ public sealed partial class SshSession
             && (result.TryGetProperty("backend", out var backend) && backend.GetString() == "cloudcli"
                 || result.TryGetProperty("cloudcliKeyRequired", out var keyRequired) && keyRequired.ValueKind == JsonValueKind.True))
             server.CloudReady = true;
-        return result;
+        return await CompleteBindingOriginAsync(result, true, ct);
     }
 
     public async Task<JsonElement> ReadCloudCliLoginAsync(CancellationToken ct, int? expectedPort = null)
@@ -245,6 +254,7 @@ public sealed partial class SshSession
             new { action = "repair", accepted = true, files, reinstallCloudCLI, updateManagedCloudCLI }, ct);
         gatewayVersion = null;
         RememberPublicGateway(result);
+        result = await CompleteBindingOriginAsync(result, true, ct);
         if (!reinstallCloudCLI || !result.TryGetProperty("cloudcliPort", out var port) || !port.TryGetInt32(out int localPort))
             return result;
 

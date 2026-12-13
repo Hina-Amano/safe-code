@@ -830,6 +830,83 @@ class SafeCodeApiTest(unittest.TestCase):
         self.assertEqual([row['tokens'] for row in registry.recent_requests(second)], [106])
         self.assertEqual(registry.overview()['stats']['limited'], 110)
 
+    def test_origin_candidates_use_public_ips_and_keep_existing_port_mapping(self):
+        settings = {'port': 45144, 'bind': '0.0.0.0'}
+        hints = {'sshHost': 'host.example', 'resolved': ['127.0.0.1', '8.8.8.8', '10.1.1.1'],
+                 'assignedIps': ['8.8.8.8', '224.0.0.1', '169.254.0.2'], 'egressIp': '1.1.1.1'}
+        self.assertEqual(list(agent.gateway_origin_candidates(settings, hints)),
+                         ['https://8.8.8.8:45144', 'https://1.1.1.1:45144'])
+        custom = 'https://relay.example:7443'
+        self.assertEqual(list(agent.gateway_origin_candidates(dict(settings, origin=custom), hints)), [custom])
+        self.assertEqual(list(agent.gateway_origin_candidates(dict(settings, bind='::'),
+                         {'sshHost':'[2606:4700:4700::1111]'})), ['https://[2606:4700:4700::1111]:45144'])
+
+    def binding_server(self):
+        public = object.__new__(server.PublicServer)
+        public.root = self.root
+        public.registry = self.registry
+        public.queue = server.RequestQueue(self.registry)
+        public.server_address = ('0.0.0.0', 45144)
+        public.config = {'cloudcli': {'configured':True}}
+        public.devices = Mock()
+        public.lock = threading.Lock()
+        public.manage_bound_gateway = Mock(return_value={'code':'fixture'})
+        (self.root/server.PUBLIC_ENABLED).touch()
+        self.enterContext(patch.object(server, 'certificate_pin', return_value='a'*64))
+        self.enterContext(patch.object(server, 'device_service_problem', return_value=None))
+        return public, {'origin':'https://1.1.1.1:45144', 'pin':'a'*64, 'port':45144}
+
+    def test_binding_preflight_saves_before_create_without_issuing(self):
+        public, proof = self.binding_server()
+        before = self.registry.list()
+        def forward(data, operation):
+            self.assertEqual(public.public_origin, proof['origin'])
+            self.assertEqual(data, {'action':'multi.create', 'review':'fixture'})
+            return {'code':'fixture'}
+        public.manage_bound_gateway.side_effect = forward
+        public.manage({'action':'multi.create', 'review':'fixture', 'binding':proof})
+        public.manage_bound_gateway.assert_called_once()
+        self.assertEqual(self.registry.list(), before)
+        self.assertEqual(len(list((self.root/'keys').iterdir())), 2)
+        self.assertEqual([c.args[1:3] for c in self.premium.call_args_list], [('check', 'extra_api_key')])
+
+    def test_binding_rejects_failed_readiness_before_submitting_review(self):
+        public, proof = self.binding_server()
+        request = {'action':'multi.create', 'review':'fixture'}
+        for invalid in (None, dict(proof, pin='b'*64), dict(proof, port=44),
+                        dict(proof, origin='https://127.0.0.1:45144'), dict(proof, origin='https://1.1.1.1:443')):
+            with self.assertRaisesRegex(ValueError, '未消耗激活次数'):
+                public.manage(dict(request, binding=invalid))
+        for dependency, failure in ((public.registry, 'check_issue'), (server, 'encode_ticket'), (server, 'atomic_write')):
+            with patch.object(dependency, failure, side_effect=OSError()), self.assertRaisesRegex(ValueError, '未消耗'):
+                public.manage(dict(request, binding=proof))
+        public.devices = None
+        with self.assertRaisesRegex(ValueError, '设备服务'):
+            public.manage(dict(request, binding=proof))
+        self.assertFalse(public.public_origin)
+        public.manage_bound_gateway.assert_not_called()
+        for action in ('binding_save', 'binding_probe'):
+            with self.assertRaises(directory.DirectoryError):
+                directory.check_operation({'action':action, 'binding':proof})
+
+    def test_registered_gateway_backfill_and_custom_origin_race(self):
+        public, proof = self.binding_server()
+        folder = self.root/'gateway-directory'
+        folder.mkdir()
+        (folder/'registered').touch()
+        self.assertTrue(public.manage({'action':'public_status'})['bindingOriginMissing'])
+        request = {'action':'binding_save','binding':proof}
+        self.assertEqual(public.manage(request)['origin'], proof['origin'])
+        self.assertFalse(public.manage({'action':'public_status'}).get('bindingOriginMissing'))
+        self.assertEqual(public.manage(request)['origin'], proof['origin'])
+        self.premium.assert_not_called()
+        public.manage_bound_gateway.assert_not_called()
+        custom = 'https://relay.example:5443'
+        public.manage({'action':'set_origin', 'origin':custom})
+        with self.assertRaisesRegex(ValueError, '公网地址已变化'):
+            public.manage(request)
+        self.assertEqual(public.public_origin, custom)
+
     def test_direct_origin_uses_current_port_and_preserves_custom_forwarding(self):
         settings = {'port': 45144, 'publicIp': None, 'bind': '0.0.0.0'}
         hints = {'sshHost': '8.8.4.4', 'assignedIps': ['10.1.2.3'], 'egressIp': '1.1.1.1'}

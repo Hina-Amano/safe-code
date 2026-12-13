@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import ssl
 import threading
+import tempfile
 import time
 
 from desktop_gateway import GatewayError, canonical_gateway_model, codex_model
@@ -209,18 +210,29 @@ class KeyRegistry:
         # raw prompt or project permissions when allowing a GPT model.
         db.execute('UPDATE codex_binding SET key_id=NULL WHERE key_id=?', (key_id,))
 
+    def issue_requires_grant(self, db):
+        ids = db.execute('SELECT id FROM keys').fetchall()
+        if len(ids) >= 500:
+            raise ValueError('Key 记录已达到 500 条上限。')
+        return any(self.has_marker(row['id']) for row in ids)
+
+    def check_issue(self):
+        # Check the same admission rules without inserting a Key or confirming a grant.
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            needed = self.issue_requires_grant(db)
+            db.rollback()
+        with tempfile.TemporaryFile(dir=self.root/'keys'):
+            pass
+        if needed:
+            premium_request(self.root, 'check', 'extra_api_key', secrets.token_hex(16))
+
     def issue(self, key_id, note='', rpm=0, budget_nanos=None, *,
               expires_at=None, allowed_models=None, project_bindings=None, developer_mode=False, raw_messages=False):
         marker = self.root/'keys'/key_id
-        def requires_grant(db):
-            ids = db.execute('SELECT id FROM keys').fetchall()
-            if len(ids) >= 500:
-                raise ValueError('Key 记录已达到 500 条上限。')
-            return any(self.has_marker(row['id']) for row in ids)
-
         created = False
         try:
-            with self.premium_write('extra_api_key', requires_grant) as (db, _):
+            with self.premium_write('extra_api_key', self.issue_requires_grant) as (db, _):
                 db.execute('INSERT INTO keys(id,note,rpm,created,budget_nanos,expires_at,allowed_models,project_bindings,'
                            'developer_mode,raw_messages) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (key_id, note, rpm, int(time.time()), budget_nanos, expires_at, allowed_models,
