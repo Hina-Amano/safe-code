@@ -186,6 +186,22 @@ def check_api_shortcuts(page, platform, capture):
              && r.bottom<=footer.top && footer.bottom<=innerHeight && e.scrollWidth===e.clientWidth;
         }"""), (platform,width,h)
     capture('api-usage-minimum')
+    expect(page.locator('#api-models small')).to_have_count(0)  # Older gateway without image metadata.
+    page.evaluate('window.apiModels[0].generatedImages = 54')
+    page.locator('#api-usage-refresh').click()
+    expect(page.locator('#api-models small')).to_have_text('已出图 54 张 · 图片未计价')
+    expect(page.locator('#api-models tr').first).to_contain_text('$1.2136')
+    for width, h in [(720,height), (660,535 if platform == 'windows' else 495)]:
+        page.set_viewport_size({'width':width, 'height':h})
+        assert rows.evaluate("""e=>{
+          e.scrollTop=0;
+          const info=e.querySelector('tbody small').getBoundingClientRect();
+          const next=e.querySelector('tbody tr:nth-child(2)').getBoundingClientRect();
+          return info.top>=e.querySelector('thead th').getBoundingClientRect().bottom-1
+            && info.bottom<=next.top && info.bottom<=e.getBoundingClientRect().bottom
+            && e.scrollWidth===e.clientWidth;
+        }"""), (platform,width,h)
+        capture('api-generated-images-'+str(width))
 
     page.locator('#api-server-mode').click()
     page.locator('#disconnect-server').click()

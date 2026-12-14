@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -27,6 +28,8 @@ KEY_ID = re.compile(r'[0-9a-f]{64}')
 PORTS = range(45300, 45332)
 MAX_JSON = 4096
 LEASE_SECONDS = 120
+SSH_HEALTH_SECONDS = 10
+SSH_RETRY_SECONDS = 2
 
 
 class DeviceError(ValueError):
@@ -272,6 +275,10 @@ class Devices:
         self.state = Path(state)
         self.home = Path.home() if home is None else Path(home)
         self.database = self.state/'device-bridge.sqlite3'
+        # A port belongs to one enrollment at a time. Bound locks/cache size to
+        # the local port pool; never block unrelated devices on SSH network I/O.
+        self._ssh_locks = {port: threading.Lock() for port in PORTS}
+        self._ssh_health = {}
         with closing(self.connect()) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, proof TEXT NOT NULL,
@@ -360,7 +367,38 @@ class Devices:
         return {'deviceId': device, 'deviceProof': proof, 'alias': alias, 'port': port,
                 'publicKey': ' '.join(public[:2]), 'proxyName': alias}
 
+    @staticmethod
+    def _check_ssh(config, alias, username):
+        # Use the same host-pinned, public-key-only login as enrollment. A bare
+        # SSH greeting followed by a close counts as an unauthenticated client.
+        try:
+            result = subprocess.run(['/usr/bin/ssh', '-F', str(config), alias, 'whoami'],
+                                    stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                                    timeout=8, encoding='utf-8', errors='replace')
+            # The Windows computer name may use an OEM code page. Only the
+            # ASCII login after the last domain separator identifies the user.
+            return result.stdout.strip().split('\\')[-1].casefold() == username.casefold()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    def _ssh_identity(row):
+        return tuple(row[k] for k in ('owner', 'platform', 'id', 'proof', 'port', 'alias', 'username', 'hostkey'))
+
+    def _remember_ssh(self, row, online):
+        lifetime = SSH_HEALTH_SECONDS if online else SSH_RETRY_SECONDS
+        until = time.monotonic() + min(lifetime, row['expires'] - time.time())
+        self._ssh_health[row['port']] = self._ssh_identity(row), until, online
+
     def configure(self, row, username, key):
+        # A client-requested verification after a reconnect must always be fresh.
+        if row['port'] not in self._ssh_locks:
+            raise DeviceError('设备回连端口无效，请重新配对。')
+        with self._ssh_locks[row['port']]:
+            self._ssh_health.pop(row['port'], None)
+            return self._configure(row, username, key)
+
+    def _configure(self, row, username, key):
         if (not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', username)
             or not isinstance(key, str) or not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,128}', key)):
             raise DeviceError('SSH 登录信息或主机公钥无效。')
@@ -393,20 +431,14 @@ class Devices:
   PermitLocalCommand no
   ConnectTimeout 5
 ''')
-        try:
-            # Windows can encode the machine/domain prefix in its OEM code page. The
-            # authorized username is ASCII, so undecodable bytes cannot match it.
-            result = subprocess.run(['/usr/bin/ssh', '-F', str(config), row['alias'], 'whoami'],
-                                    capture_output=True, check=True, timeout=8, encoding='utf-8', errors='replace')
-            if result.stdout.strip().split('\\')[-1].casefold() != username.casefold():
-                raise ValueError()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise DeviceError('无法验证专用 SSH 连接。') from None
+        if not self._check_ssh(config, row['alias'], username):
+            raise DeviceError('无法验证专用 SSH 连接。')
         with closing(self.connect()) as db, db:
             changed = db.execute('UPDATE devices SET ready=1,username=?,hostkey=? WHERE id=? AND proof=? AND expires>?',
                                  (username, key, row['id'], row['proof'], int(time.time()))).rowcount
         if not changed:
             raise DeviceError('配对在验证完成前已过期，请重新配对。')
+        self._remember_ssh(dict(row, username=username, hostkey=key), True)
         return self.command(row)
 
     def command(self, row):
@@ -460,25 +492,33 @@ class Devices:
         return op in ('Login', 'Ping', 'NewWorkConn')
 
     def chat_binding(self, owner, platform, device, proof):
-        row = self.enrolled(owner, platform, device, proof)
-        if not row['ready'] or row['expires'] <= time.time():
+        # Only an SSH liveness result is shared, never the authorization.
+        def current():
+            row = self.enrolled(owner, platform, device, proof)
+            if not row['ready'] or row['expires'] <= time.time() or row['port'] not in self._ssh_locks:
+                raise DeviceOffline('SafeCode 设备控制已离线。')
+            return row
+
+        row = current()
+        identity = self._ssh_identity(row)
+        with self._ssh_locks[row['port']]:
+            cached = self._ssh_health.get(row['port'])
+            if cached and cached[0] == identity and time.monotonic() < cached[1]:
+                online = cached[2]
+            else:
+                # An earlier verification can have occupied the lock until
+                # after the lease expired. Do not probe a reassigned port.
+                row = current()
+                if self._ssh_identity(row) != identity:
+                    raise DeviceOffline('SafeCode 设备控制已离线。')
+                config = self.ssh_folder(device)/'config'
+                online = self._check_ssh(config, row['alias'], row['username'])
+                self._remember_ssh(row, online)
+        # A lease may expire or the user may unpair while we wait for the
+        # shared check. Never send a command using a replacement enrollment.
+        row = current()
+        if not online or self._ssh_identity(row) != identity:
             raise DeviceOffline('SafeCode 设备控制已离线。')
-        try:
-            with socket.create_connection(('127.0.0.1', row['port']), timeout=2) as connection:
-                prefix = b'SSH-'
-                received = b''
-                deadline = time.monotonic() + 2
-                while len(received) < len(prefix):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError()
-                    connection.settimeout(remaining)
-                    chunk = connection.recv(len(prefix) - len(received))
-                    received += chunk
-                    if not chunk or not prefix.startswith(received):
-                        raise OSError()
-        except OSError:
-            raise DeviceOffline('SafeCode 设备控制已离线。') from None
         return {'id': row['id'], 'platform': row['platform'], 'hostname': row['hostname'],
                 'username': row['username'], 'alias': row['alias'], 'command': self.command(row),
                 'workspace_machine':workspace_machine(row['platform'], row['username'], row['hostkey'])}

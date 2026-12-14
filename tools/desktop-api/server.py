@@ -38,12 +38,12 @@ from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, Di
                                installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptBlocked, PromptReviewer
-from realtime_usage import codex_turn_usage, RealtimeUsage, USAGE_FIELDS, unmetered_usage
+from realtime_usage import codex_turn_usage, follow_codex_exec, indexed_session, RealtimeUsage, USAGE_FIELDS, unmetered_usage
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 124
+GATEWAY_REVISION = 137
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -69,20 +69,31 @@ class PublicManager(Manager):
     def read_codex_usage(self, session, model, dispatch_ms, reported):
         if not CLOUDCLI_SESSION_ID.fullmatch(session) or not (Path.home()/'.codex/sessions').is_dir():
             return None
+        native = None
         try:
-            if self.cloudcli.agent_capabilities().get('sessionStatus') is not True:
+            if self.cloudcli.agent_capabilities().get('sessionStatus') is True:
+                row = agent_metadata(self.cloudcli.config, 'sessions/'+session)
+                if row.get('sessionId') != session or row.get('provider') != 'codex':
+                    return None
+                native = row.get('providerSessionId')
+        except CloudCliError as error:
+            if error.status != 503 or error.route_reason != 'source_state_unknown':
                 return None
-            row = agent_metadata(self.cloudcli.config, 'sessions/'+session)
-        except CloudCliError:
-            return None
-        if row.get('sessionId') != session or row.get('provider') != 'codex':
-            return None
-        snapshot = codex_turn_usage(Path.home(), row.get('providerSessionId'),
-                                    model.removeprefix('safecode-codex-'), dispatch_ms, reported)
+        if not native:
+            # A successful dispatch can have an unavailable Agent status response.
+            # The local provider index is the same one used for live Claude accounting.
+            try:
+                binding = indexed_session(Path.home(), session, 'codex')
+            except (OSError, sqlite3.Error):
+                return None
+            if not binding:
+                return None
+            native, _ = binding
+        snapshot = codex_turn_usage(Path.home(), native,
+                                    model.removeprefix('safecode-codex-'), dispatch_ms, reported, detailed=True)
         if snapshot:
-            totals, calls = snapshot
-            self.accounting.codex_calls = calls
-            return totals, dict(zip(TOKEN_FIELDS, map(sum, zip(*calls))))
+            self.accounting.codex_turn = snapshot
+            return snapshot.totals, snapshot.tokens
         return None
 
     def capture(self, turn_id):
@@ -451,7 +462,8 @@ class PublicHandler(Handler):
             return report
         stage = report['stage']
         steer_reason = getattr(self, 'route_conflict', None)
-        if steer_reason in ('cloudcli_steer_unsupported', 'cloudcli_steer_unconfirmed', 'cloudcli_steer_connection'):
+        if steer_reason in ('cloudcli_steer_unsupported', 'cloudcli_steer_unconfirmed', 'cloudcli_steer_connection',
+                            'question_ack_timeout'):
             reason = steer_reason
         elif status == 503:
             reason = self.device_failure or report['errorType']
@@ -718,7 +730,7 @@ class PublicHandler(Handler):
                 manager.accounting.model = model
                 manager.accounting.finished = None
                 manager.accounting.live_usage = []
-                manager.accounting.codex_calls = None
+                manager.accounting.codex_turn = None
                 try:
                     try:
                         encoded = self.headers.get('X-SafeCode-Desktop-User','')
@@ -758,7 +770,7 @@ class PublicHandler(Handler):
                     record['model'] = getattr(manager.accounting, 'model', model)
                     self.server.registry.record(self.digest, record['model'],
                                                 record['outcome'] not in ('success', 'limited'), usage, request=record,
-                                                metered_tokens=metered_tokens, codex_calls=manager.accounting.codex_calls)
+                                                metered_tokens=metered_tokens, codex_turn=manager.accounting.codex_turn)
         except PromptBlocked as error:
             record.update(outcome='blocked', status=200)
             return self.blocked_message(requested, str(error))
@@ -838,6 +850,9 @@ class PublicServer(ThreadingHTTPServer):
         self.tls.load_cert_chain(root/'cert.pem', root/'key.pem')
         super().__init__((config['bind'], config['port']), PublicHandler)
         self.directory = GatewayDirectory(root, self.manage, lambda: self.public_enabled)
+        if cloudcli:
+            threading.Thread(target=follow_codex_exec, args=(self.registry, Path.home(), self.codex_sync_stop),
+                             daemon=True, name='codex-exec-usage').start()
 
     def server_close(self):
         if hasattr(self, 'codex_sync_stop'):
@@ -1259,8 +1274,10 @@ class PublicServer(ThreadingHTTPServer):
             status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
                       'gatewayRevision': GATEWAY_REVISION,
                       'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
-            if status['enabled'] and not self.public_origin and self.has_directory_identity():
-                status['bindingOriginMissing'] = True
+            if status['enabled'] and self.has_directory_identity():
+                status['bindingRegistered'] = True
+                if not self.public_origin:
+                    status['bindingOriginMissing'] = True
             if status['enabled'] and request.get('runtime') is True:
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),

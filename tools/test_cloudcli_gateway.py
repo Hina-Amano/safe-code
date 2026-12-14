@@ -557,6 +557,58 @@ class CloudCLIStreamTests(unittest.TestCase):
             self.consume(frames)
         self.assertEqual(failed.exception.status, 504)
 
+    def test_decision_ack_deadline_ignores_pings_and_unrelated_confirmations(self):
+        from websocket import ABNF
+        now = 0
+
+        class Socket(ChatSocketFixture):
+            def recv_data(self, *, control_frame):
+                nonlocal now
+                now += 30
+                if now == 30:
+                    return ABNF.OPCODE_TEXT, json.dumps({
+                        'kind': 'permission_resolved', 'requestId': 'other', 'sessionId': CLOUD_SESSION,
+                    }).encode()
+                if now > 120:
+                    raise AssertionError('Heartbeats kept the unconfirmed answer alive')
+                return ABNF.OPCODE_PING, b''
+
+        progress = gateway.CloudCliProgress(None, None)
+        progress.session = CLOUD_SESSION
+        progress.awaiting_decision = 'pending'
+        progress.decision_deadline = 120
+        source = gateway.CloudCliSocketEvents(Socket(None), CLOUD_SESSION, progress=progress)
+        source.started = True
+        with patch.object(gateway.time, 'monotonic', side_effect=lambda: now), self.assertRaises(
+                gateway.CloudCliError) as failed:
+            next(gateway.cloudcli_events(source, progress))
+        self.assertEqual((failed.exception.status, failed.exception.route_reason), (409, 'question_ack_timeout'))
+        self.assertEqual(now, 120)
+
+    def test_confirmed_answer_allows_long_work_and_web_form_can_wait_for_user(self):
+        for sent in (True, False):
+            now = 0
+            progress = gateway.CloudCliProgress(None, None)
+
+            class Source:
+                def readline(self, _limit):
+                    nonlocal now
+                    if now == 1:
+                        progress.awaiting_decision = 'pending'
+                        progress.decision_deadline = 121 if sent else None
+                    now, event = next(frames)
+                    return b'data: ' + json.dumps(event).encode()
+
+            frames = iter([(1, {'type': 'session-id', 'sessionId': CLOUD_SESSION}),
+                           (2, {'kind': 'text', 'role': 'assistant', 'content': 'Ready.'}),
+                           (3 if sent else 3600, {'kind': 'permission_resolved', 'requestId': 'pending'}),
+                           (10800, {'kind': 'complete', 'exitCode': 0}), (10801, {'type': 'done'})])
+            with self.subTest(sent=sent), patch.object(gateway.time, 'monotonic', side_effect=lambda: now), self.assertRaises(
+                    StopIteration) as done:
+                next(gateway.cloudcli_events(Source(), progress))
+            self.assertEqual(done.exception.value[0], CLOUD_SESSION)
+            self.assertIsNone(progress.decision_deadline)
+
     def test_unretained_events_do_not_exhaust_the_reply_budget(self):
         frames = [(0, {'type': 'session-id', 'sessionId': CLOUD_SESSION})]
         frames.extend((1, None) for _ in range(50001))
@@ -4202,7 +4254,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def test_translated_question_uses_the_original_cloudcli_choices_and_keeps_custom_answer(self):
         self.assert_desktop_question_flow(new_format=True, note='Keep the Sample ID.', localize=True)
 
-    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None, localize=False):
+    def test_unconfirmed_desktop_answer_releases_turn_without_resending(self):
+        self.assert_desktop_question_flow(drop_ack='pending')
+
+    def test_missing_ack_does_not_abort_a_different_question_in_same_session(self):
+        self.assert_desktop_question_flow(drop_ack='replaced')
+
+    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None, localize=False, drop_ack=False):
         credentials = {'username': 'fixture-user', 'password': 'fixture-password'}
         second_model = 'claude-sonnet-5-5'
         self.config['models'].append(second_model)
@@ -4267,6 +4325,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
                    'toolId': 'fixture-tool', 'toolInput': questions}
             yield {'kind': 'permission_request', **pending}
             self.assertTrue(accepted.is_set())
+            if drop_ack:
+                from websocket import WebSocketTimeoutException
+                raise WebSocketTimeoutException()
             yield {'kind': 'permission_resolved', 'sessionId': CLOUD_SESSION, 'requestId': pending['requestId']}
             yield {'kind': 'text', 'sessionId': CLOUD_SESSION, 'role': 'assistant',
                    'content': 'Fixture selections accepted.'}
@@ -4278,8 +4339,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
         def connect(*args, timeout, **kwargs):
             if timeout != 90:
+                current = pending
+                if drop_ack == 'replaced' and accepted.is_set():
+                    current = {**pending, 'requestId': 'other-approval'}
                 return ChatSocketFixture(on_send, [{'kind': 'chat_subscribed', 'sessionId': CLOUD_SESSION,
-                    'isProcessing': True, 'pendingPermissions': [pending]}])
+                    'isProcessing': True, 'pendingPermissions': [current]}])
             if not actions:
                 return HeartbeatSocket(on_send, cloud_events())
             return ChatSocketFixture(on_send, [
@@ -4354,6 +4418,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     reviewer.assert_called_once_with(note)
             else:
                 status, reply = self.request(second_request)
+            if drop_ack:
+                self.assertEqual(status, 409, reply)
+                self.assertIn('确认追问答复超时', reply['error']['message'])
+                self.assertFalse(self.manager.cloudcli.active_conversations)
+                self.assertFalse(self.manager.cloudcli.paused_turns)
+                self.assertEqual(self.request(second_request)[0], 409)
+                expected = ['chat.send', 'chat.permission-response']
+                if drop_ack == 'pending':
+                    expected.append('chat.abort')
+                self.assertEqual([a['type'] for a in actions if a['type'] != 'chat.subscribe'], expected)
+                return
             self.assertEqual(status, 200, reply)
             self.assertEqual(reply['model'], MODEL)
             self.assertIn('Fixture selections accepted.', shown(reply['content']))
@@ -4382,7 +4457,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                           'Texture?': {'notes': 'Original note\n\nReviewed: ' + note}}
             self.assertEqual(actions, [
                 dispatch,
-                {'type': 'chat.subscribe', 'sessions': [{'sessionId': CLOUD_SESSION}]},
+                {'type': 'chat.subscribe', 'sessions': [{'sessionId': CLOUD_SESSION, 'lastSeq': 2**53 - 1}]},
                 {'type': 'chat.permission-response', 'allow': True, 'requestId': pending['requestId'],
                  'updatedInput': updated},
             ])

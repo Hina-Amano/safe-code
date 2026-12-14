@@ -86,9 +86,24 @@ with sync_playwright() as pw:
     page.locator("#api-usage-refresh").click()
     expect(page.locator("#api-model-table")).to_be_hidden()
     expect(page.locator("#api-spend")).to_have_text(spend)
+    def check_access_buttons():
+        buttons = page.locator(".key-access-actions > button:visible")
+        expect(buttons).to_have_count(5)
+        archive, replace, refresh, disable, launch = buttons.evaluate_all("""buttons => buttons.map(b => {
+            const {left, right, top, height} = b.getBoundingClientRect();
+            return {left, right, top, height, clipped: b.scrollWidth > b.clientWidth + 1};
+        })""")
+        for button in (archive, replace, refresh, disable, launch):
+            assert button["height"] == 36 and not button["clipped"], button
+        assert archive["top"] == replace["top"] == refresh["top"]
+        assert disable["top"] == launch["top"] == archive["top"] + 44
+        assert archive["left"] == disable["left"] and archive["right"] == disable["right"]
+        assert replace["left"] == launch["left"] and refresh["right"] == launch["right"]
+
     page.locator("#api-manage-key").click()
     progress = page.locator("#desktop-key-progress")
     expect(progress).to_contain_text("补录 CloudCLI 网页授权")
+    check_access_buttons()
     page.locator("#desktop-key-refresh").click()
     expect(progress).to_contain_text("模型列表已更新")
     expect(progress).to_contain_text("补录 CloudCLI 网页授权")
@@ -139,6 +154,14 @@ with sync_playwright() as pw:
     page.goto("https://safe-code.local/web/index.html?mac-panel")
     expect(warning).to_be_visible()
     expect(warning).to_contain_text("补录 CloudCLI 网页授权")
+    page.locator("#api-manage-key").click()
+    page.set_viewport_size({"width": 360, "height": 400})
+    page.evaluate("safeCodePresentNativeDialog('desktop-key-dialog')")
+    check_access_buttons()
+    if args.screenshots:
+        page.screenshot(path=str(args.screenshots / "key-access-mac-layout.png"))
+    page.set_viewport_size({"width": 800, "height": 595})
+    page.goto("https://safe-code.local/web/index.html?mac-panel")
     picker.click()
     expect(rows).to_have_count(2)
     page.set_viewport_size({"width": 440, "height": 200})

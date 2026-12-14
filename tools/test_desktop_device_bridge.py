@@ -2,12 +2,12 @@ import importlib.util
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import socket
+import threading
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('device_bridge_fixture', ROOT/'tools/desktop-api/device_bridge.py')
@@ -80,29 +80,108 @@ class DevicePairingTests(unittest.TestCase):
                 self.assertEqual(bridge.listed_devices(root, []), {})
 
 
-    def test_device_liveness_reads_a_fragmented_ssh_prefix_with_a_deadline(self):
+    def paired(self, root, store, owner, platform='windows'):
+        (root/'keys').mkdir(exist_ok=True)
+        (root/'keys'/owner).touch()
+        peer = store.prepare(owner, platform, 'example')
+        args = (owner, platform, peer['deviceId'], peer['deviceProof'])
+        with patch.object(store, '_check_ssh', return_value=True):
+            store.configure(store.enrolled(*args), 'tester', peer['publicKey'])
+        return args
+
+    def test_binding_shares_verified_login_but_never_shares_authorization(self):
         with tempfile.TemporaryDirectory() as folder:
-            devices = bridge.Devices(Path(folder), home=Path(folder))
-            row = dict(ready=True, expires=bridge.time.time()+60, port=1234, id='a'*20,
-                       platform='macos', hostname='fixture', username='fixture', alias='fixture', hostkey=None)
-            for chunks, online in [([b'S', b'S', b'H-'], True), ([b'SSH-'], True),
-                                   ([b'S', b''], False), ([b'S', b'X'], False),
-                                   ([b'S', socket.timeout()], False)]:
-                with self.subTest(chunks=chunks):
-                    stream = MagicMock()
-                    stream.__enter__.return_value = stream
-                    stream.recv.side_effect = chunks
-                    with patch.object(devices, 'enrolled', return_value=row), \
-                         patch.object(bridge.socket, 'create_connection', return_value=stream):
-                        if online:
-                            self.assertEqual(devices.chat_binding('owner','macos',row['id'],'proof')['id'], row['id'])
-                        else:
-                            with self.assertRaises(bridge.DeviceOffline):
-                                devices.chat_binding('owner','macos',row['id'],'proof')
-                    timeouts = [args[0] for args, _ in stream.settimeout.call_args_list]
-                    self.assertEqual(len(timeouts), len(chunks))
-                    self.assertTrue(all(0 < value <= 2 for value in timeouts))
-                    self.assertEqual(timeouts, sorted(timeouts,reverse=True))
+            root = Path(folder)
+            store = bridge.Devices(root, home=root)
+            with patch.object(bridge.time, 'monotonic', return_value=10) as clock:
+                args = self.paired(root, store, 'a'*64)
+                row = store.enrolled(*args)
+                config = store.ssh_folder(args[2])/'config'
+                with patch.object(bridge.socket, 'create_connection', side_effect=AssertionError('bare connection')), \
+                     patch.object(bridge.subprocess, 'run') as login:
+                    self.assertEqual(store.chat_binding(*args)['id'], args[2])
+                    for other in [('b'*64, *args[1:]), (args[0], 'macos', *args[2:]), (*args[:3], 'a'*43)]:
+                        with self.assertRaises(bridge.DeviceError):
+                            store.chat_binding(*other)
+                    login.assert_not_called()
+                    clock.return_value += bridge.SSH_HEALTH_SECONDS
+                    login.return_value.stdout = 'WIN\\tester\r\n'
+                    with ThreadPoolExecutor(12) as pool:
+                        calls = [pool.submit(store.chat_binding, *args) for _ in range(32)]
+                        self.assertTrue(all(c.result()['id'] == args[2] for c in calls))
+                    self.assertEqual(login.call_count, 1)
+                    self.assertEqual(login.call_args[0][0], ['/usr/bin/ssh','-F',str(config),row['alias'],'whoami'])
+                    self.assertTrue(login.call_args[1]['check'])
+                    self.assertIn('StrictHostKeyChecking yes', config.read_text())
+                    (root/'keys'/args[0]).unlink()
+                    with self.assertRaises(bridge.DeviceError):
+                        store.chat_binding(*args)
+                    (root/'keys'/args[0]).touch()
+                    with patch.object(bridge.time, 'time', return_value=row['expires']):
+                        with self.assertRaises(bridge.DeviceOffline):
+                            store.chat_binding(*args)
+                    self.assertEqual(login.call_count, 1)
+
+    def test_offline_backoff_and_explicit_reverification_after_reconnect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = bridge.Devices(root, home=root)
+            args = self.paired(root, store, 'a'*64, 'macos')
+            row = store.enrolled(*args)
+            with patch.object(bridge.time, 'monotonic', return_value=bridge.time.monotonic()+30) as clock, \
+                 patch.object(bridge.subprocess, 'run') as login:
+                login.side_effect = subprocess.TimeoutExpired('ssh', 8)
+                for _ in range(10):
+                    with self.assertRaises(bridge.DeviceOffline):
+                        store.chat_binding(*args)
+                self.assertEqual(login.call_count, 1)
+                clock.return_value += bridge.SSH_RETRY_SECONDS
+                login.side_effect = None
+                login.return_value.stdout = 'another-account'
+                with self.assertRaises(bridge.DeviceOffline):
+                    store.chat_binding(*args)
+                login.return_value.stdout = 'tester\n'
+                store.configure(row, row['username'], row['hostkey'])
+                self.assertEqual(store.chat_binding(*args)['id'], args[2])
+                self.assertEqual(login.call_count, 3)
+                login.side_effect = subprocess.CalledProcessError(255, 'ssh')
+                with self.assertRaises(bridge.DeviceError):
+                    store.configure(row, row['username'], row['hostkey'])
+                with self.assertRaises(bridge.DeviceOffline):
+                    store.chat_binding(*args)
+
+    def test_device_probe_never_blocks_other_keys_or_outlives_unpair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = bridge.Devices(root, home=root)
+            first = self.paired(root, store, 'a'*64)
+            other = self.paired(root, store, 'b'*64)
+            row = store.enrolled(*first)
+            started, resume = threading.Event(), threading.Event()
+
+            def check(config, alias, username):
+                if alias == row['alias']:
+                    started.set()
+                    self.assertTrue(resume.wait(5))
+                return True
+
+            with patch.object(bridge.time, 'monotonic', return_value=bridge.time.monotonic()+30), \
+                 patch.object(store, '_check_ssh', side_effect=check) as login, ThreadPoolExecutor(2) as pool:
+                checking = pool.submit(store.chat_binding, *first)
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(pool.submit(store.chat_binding, *other).result(2)['id'], other[2])
+                    store.revoke(row)
+                finally:
+                    resume.set()
+                with self.assertRaises(bridge.DeviceError):
+                    checking.result(2)
+                replacement = self.paired(root, store, first[0])
+                self.assertEqual(store.enrolled(*replacement)['port'], row['port'])
+                with self.assertRaises(bridge.DeviceError):
+                    store.chat_binding(*first)
+                self.assertEqual(store.chat_binding(*replacement)['id'], replacement[2])
+                self.assertEqual(login.call_count, 2)
 
     def test_key_can_use_only_its_verified_ssh_device_and_stops_when_identity_changes(self):
         with tempfile.TemporaryDirectory() as folder:

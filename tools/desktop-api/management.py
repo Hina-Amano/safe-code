@@ -57,6 +57,15 @@ class KeyRegistry:
                     key_id TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
                     cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, PRIMARY KEY (key_id, model)
                 );
+                CREATE TABLE IF NOT EXISTS codex_exec_pending (
+                    native TEXT PRIMARY KEY, key_id TEXT NOT NULL, parent TEXT NOT NULL,
+                    dispatch_ms INTEGER NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS codex_turn_receipts (
+                    native TEXT NOT NULL, turn TEXT NOT NULL, key_id TEXT NOT NULL, parent TEXT,
+                    model TEXT NOT NULL, images INTEGER NOT NULL, PRIMARY KEY (native, turn)
+                );
+                CREATE INDEX IF NOT EXISTS codex_receipts_key ON codex_turn_receipts(key_id,model) WHERE images>0;
                 CREATE TABLE IF NOT EXISTS request_log (
                     id INTEGER PRIMARY KEY, key_id TEXT NOT NULL, model TEXT NOT NULL,
                     at INTEGER NOT NULL, outcome TEXT NOT NULL, status INTEGER,
@@ -272,6 +281,7 @@ class KeyRegistry:
             models = [dict(model) for model in db.execute(
                 'SELECT model,input,output,cache_read,cache_write,cost_nanos,unpriced_tokens FROM usage '
                 'WHERE key_id=? ORDER BY requests DESC,model', (key_id,))]
+            self._include_images(db, key_id, models)
         budget = row['budget_nanos']
         used = sum(model['cost_nanos'] for model in models)
         return {'budget_nanos': budget, 'used_nanos': used,
@@ -344,12 +354,39 @@ class KeyRegistry:
             db.execute('DELETE FROM request_log WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM usage WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM codex_billed_counts WHERE key_id=?', (key_id,))
+            db.execute('DELETE FROM codex_turn_receipts WHERE key_id=?', (key_id,))
+            db.execute('DELETE FROM codex_exec_pending WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM live_usage_receipts WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM keys WHERE id=?', (key_id,))
 
-    def record(self, key_id, model, failed, tokens, *, request=None, metered_tokens=0, codex_calls=None):
+    @staticmethod
+    def _include_images(db, key_id, models):
+        # Keep the existing usage table readable by older gateways after a rollback.
+        counts = dict(db.execute('SELECT model,SUM(images) FROM codex_turn_receipts '
+                                 'WHERE key_id=? AND images>0 GROUP BY model', (key_id,)))
+        for row in models:
+            if row['model'] in counts:
+                row['generated_images'] = counts[row['model']]
+
+    def bind_codex_exec(self, key_id, parent, dispatch_ms, native, device, inode):
+        with self.connect() as db:
+            db.execute('''INSERT OR IGNORE INTO codex_exec_pending
+                SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM keys WHERE id=?)
+                AND NOT EXISTS (SELECT 1 FROM codex_turn_receipts WHERE native=?)''',
+                       (native, key_id, parent, dispatch_ms, device, inode, key_id, native))
+
+    def pending_codex_exec(self, key_id=None):
+        with self.connect() as db:
+            if key_id is None:
+                return db.execute('SELECT * FROM codex_exec_pending').fetchall()
+            return db.execute('SELECT * FROM codex_exec_pending WHERE key_id=?', (key_id,)).fetchall()
+
+    def record(self, key_id, model, failed, tokens, *, request=None, metered_tokens=0, codex_calls=None,
+               codex_turn=None, pending=None):
         model = canonical_gateway_model(model)
         counts = [tokens.get(k, 0) for k in TOKEN_FIELDS]
+        if codex_turn:
+            codex_calls = codex_turn.calls
         if codex_calls and codex_model(model) and list(map(sum, zip(*codex_calls))) == counts:
             # A single Desktop turn can contain several differently sized model requests.
             cost, unpriced = map(sum, zip(*(estimate(model, call) for call in codex_calls)))
@@ -357,6 +394,28 @@ class KeyRegistry:
             cost, unpriced = usage_price(model, tokens)
         now = int(time.time())
         with self.connect() as db:
+            if codex_turn:
+                # Claim the turn and update every ledger in one transaction, even when a
+                # delayed child, the foreground poll and a direct reader finish together.
+                db.execute('BEGIN IMMEDIATE')
+                if pending is not None:
+                    deleted = db.execute('''DELETE FROM codex_exec_pending WHERE native=? AND key_id=?
+                        AND parent=? AND device=? AND inode=? AND dispatch_ms=?''',
+                        (codex_turn.native, key_id, pending['parent'], pending['device'],
+                         pending['inode'], pending['dispatch_ms']))
+                    if not deleted.rowcount:
+                        return
+                elif db.execute('SELECT 1 FROM codex_exec_pending WHERE native=?',
+                                (codex_turn.native,)).fetchone():
+                    # The witnessed parent owns settlement, including when a second
+                    # reader reaches the same rollout before the child monitor does.
+                    return
+                inserted = db.execute('''INSERT OR IGNORE INTO codex_turn_receipts
+                    SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM keys WHERE id=?)''',
+                    (codex_turn.native, codex_turn.turn_id, key_id, pending['parent'] if pending else None,
+                     model, codex_turn.images, key_id))
+                if not inserted.rowcount:
+                    return
             self._upsert_usage(db, key_id, model, 1, int(failed), counts, now, cost, unpriced)
             if cost and (codex_model(model) or model.startswith('gpt-')):
                 self._mark_codex_billed(db, key_id, model)
@@ -420,6 +479,7 @@ class KeyRegistry:
             cutoff = int(time.time()) - LOG_RETENTION_SECONDS
             db.execute('DELETE FROM request_log WHERE at < ?', (cutoff,))
             db.execute('DELETE FROM live_usage_receipts WHERE updated < ?', (cutoff,))
+            db.execute('DELETE FROM codex_exec_pending WHERE dispatch_ms < ?', (cutoff*1000,))
 
     def list(self, *, include_project_bindings=False):
         with self.connect() as db:
@@ -456,9 +516,12 @@ class KeyRegistry:
 
     def usage(self, key_id):
         with self.connect() as db:
-            return [dict(row) for row in db.execute(
+            db.execute('BEGIN')
+            models = [dict(row) for row in db.execute(
                 'SELECT model,requests,failures,input,output,cache_read,cache_write,last_used,cost_nanos,unpriced_tokens FROM usage '
                 'WHERE key_id=? ORDER BY requests DESC,model', (key_id,))]
+            self._include_images(db, key_id, models)
+            return models
 
     def recent_requests(self, key_id=None):
         query = 'SELECT key_id, model, at, outcome, status, wait_ms, duration_ms, tokens FROM request_log WHERE tokens > 0'

@@ -156,6 +156,8 @@ public sealed partial class SshSession
         request.Remove("background", out var background);
         string? action = request.GetValueOrDefault("action").ValueKind == JsonValueKind.String
             ? request["action"].GetString() : null;
+        if (action == "binding_firewall")
+            throw new InvalidOperationException("请通过生成绑定码或更新网关自动检查端口。");
         if (request.ContainsKey("gateway_target"))
         {
             if (action != "issue") return await RequestGatewayAsync(request, ct);
@@ -169,15 +171,23 @@ public sealed partial class SshSession
         if (action == "refresh_subscription") return await RefreshPublicGatewaySubscriptionAsync(ct);
         if (action == "multi.create")
         {
-            try { request["binding"] = await VerifiedBindingAsync(ct); }
+            await bindingRepair.WaitAsync(ct);
+            try
+            {
+                request["binding"] = await VerifiedBindingAsync(ct);
+                bindingWarning = null;
+                nextBindingCheck = DateTime.MaxValue;
+            }
             catch (InvalidOperationException error)
             {
                 throw new InvalidOperationException(error.Message + " 未消耗激活次数。", error);
             }
+            finally { bindingRepair.Release(); }
         }
         if (action is not ("issue" or "refresh_ticket"))
         {
             var result = await RequestGatewayAsync(request, ct);
+            if (action is "set_port" or "set_origin") nextBindingCheck = DateTime.MinValue;
             return action == "list"
                 ? await WithGatewayOverviewAsync(result, background.ValueKind == JsonValueKind.True, ct)
                 : result;

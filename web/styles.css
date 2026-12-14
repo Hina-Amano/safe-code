@@ -1237,6 +1237,13 @@ small {
 .api-usage-table tbody th {
   font-weight: 500;
 }
+.api-usage-table tbody th small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 400;
+}
 #api-usage-message {
   margin: 0;
   padding: 14px;
@@ -3280,9 +3287,6 @@ dialog > .titlebar .close svg {
 #desktop-key-field label {
   margin-bottom: 0;
 }
-#desktop-key-open span {
-  line-height: 1.25;
-}
 
 /* 9.16 次要按钮与危险操作 */
 .key-secondary {
@@ -3321,18 +3325,23 @@ dialog > .titlebar .close svg {
 }
 
 /* 9.17 Key 接入与 Key 存档 */
-#desktop-key-form .key-access-actions {
-  justify-content: flex-end;
+#desktop-key-form {
+  padding-bottom: 0;
 }
-#desktop-key-form .key-access-actions #key-library-entry {
-  margin-right: auto;
-  border-color: var(--line-strong);
-  background: var(--surface);
-  color: var(--brand);
-  box-shadow: none;
+.key-access-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(max-content, 1fr));
+  margin-bottom: 0;
 }
-#desktop-key-form .key-access-actions #key-library-entry:hover:not(:disabled) {
-  background: var(--surface-subtle);
+.key-access-actions > button {
+  padding-inline: 6px;
+}
+/* 五个操作排成三列，末行的主按钮占右侧两列。 */
+.key-access-actions:has(> :nth-child(5 of :not([hidden])):nth-last-child(1 of :not([hidden]))) {
+  grid-template-columns: repeat(3, 1fr);
+}
+.key-access-actions > :nth-child(odd of :not([hidden])):nth-last-child(1 of :not([hidden])) {
+  grid-column: span 2;
 }
 #key-list-dialog {
   width: 480px;

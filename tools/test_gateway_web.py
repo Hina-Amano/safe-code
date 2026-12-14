@@ -66,6 +66,7 @@ class DashboardUpdate(unittest.TestCase):
         for name in ('log', 'provision_gateway_devices', 'migrate_default_cloudcli_memory_limit',
                      'secure_root_directory'):
             self.enterContext(patch.object(agent, name))
+        self.ensure_usage = self.enterContext(patch.object(agent, 'ensure_cloud_usage_plugins'))
         self.enterContext(patch.object(agent.os, 'chown'))
 
     def snapshot(self):
@@ -124,8 +125,11 @@ class DashboardUpdate(unittest.TestCase):
 
     def test_background_and_repeated_update(self):
         self.check_success(self.update())
+        self.ensure_usage.assert_called_once_with()
+        self.ensure_usage.reset_mock()
         with patch.object(web, 'exchange', side_effect=AssertionError('redundant swap')):
             self.check_success(self.update())
+        self.ensure_usage.assert_called_once_with()
 
     def test_components_detect_drift_and_repair_without_restarting_api(self):
         check = lambda: agent.gateway_components_outdated(self.entry, 118)
@@ -154,6 +158,7 @@ class DashboardUpdate(unittest.TestCase):
     def test_foreground_upgrade_stopped_web_service_stays_stopped(self):
         self.pid = '0'
         self.check_success(self.update(background=False))
+        self.ensure_usage.assert_called_once_with()
 
     def test_no_site_is_created_or_enabled(self):
         self.unit.unlink()

@@ -87,14 +87,16 @@ class GatewayReauthorization(unittest.TestCase):
         self.bundle.side_effect = populate
         self.upgrade.return_value = {**self.status, 'gatewayRevision':116}
         with (patch.object(agent, 'gateway_cloudcli_update') as promotion,
-              patch.object(agent, 'install_cloud_usage_plugin'), patch.object(agent, 'migrate_default_cloudcli_memory_limit')):
+              patch.object(agent, 'ensure_cloud_usage_plugins') as ensure_usage, patch.object(agent, 'migrate_default_cloudcli_memory_limit')):
             promotion.return_value.__enter__.return_value = True
             agent.install_safe_code_api(self.entry, ['fixture-admin'], self.request, ['fixture-python'])
             promotion.assert_not_called()
+            ensure_usage.assert_not_called()
             request = {**self.request, 'authorizeExisting':False}
             promoted = agent.install_safe_code_api(self.entry, ['fixture-admin'], request, ['fixture-python'])
             self.assertEqual(promoted['gatewayRevision'],116)
             promotion.assert_called_once()
+            ensure_usage.assert_called_once_with()
             self.assertEqual(promotion.call_args.args[2], ['fixture-admin'])
             self.assertTrue(self.upgrade.call_args.kwargs['defer_recovery'])
             promotion.return_value.__exit__.assert_called_once()

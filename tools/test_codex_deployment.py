@@ -188,7 +188,7 @@ class Deployment(unittest.TestCase):
         modules = self.root/'modules'
         modules.mkdir()
         for name in ('agent.py', 'network.py', 'socks_egress.py', 'cloudcli-lock.json.gz',
-                     'gateway_web.py', 'browser-bridge.js'):
+                     'gateway_web.py', 'gateway_firewall.py', 'browser-bridge.js', 'usage-plugins.zip'):
             (modules/name).write_bytes(b'test')
         state = self.root/'state'
         state.mkdir()
@@ -209,17 +209,23 @@ class Deployment(unittest.TestCase):
             self.assertEqual(args[-2:], (None, None))
             return {'gatewayRevision':116}
         self.enterContext(patch.object(agent,'replace_gateway_programs',side_effect=replace))
+        ensure_usage = self.enterContext(patch.object(agent, 'ensure_cloud_usage_plugins'))
         for updating in (False, True):
             options={'action':'repair','accepted':True,'reinstallCloudCLI':False,'updateManagedCloudCLI':updating}
             job = agent.start_job({'op':'safe_code_api_repair','options':options})
             folder = state/'jobs'/job['jobId']
             self.assertEqual((folder/'cloudcli-lock.json.gz').exists(), updating)
-            for name in ('gateway_web.py', 'browser-bridge.js'):
+            for name in ('gateway_web.py', 'gateway_firewall.py', 'browser-bridge.js', 'usage-plugins.zip'):
                 self.assertEqual((folder/name).read_bytes(), b'test')
             request = json.loads((folder/'request.json').read_text())
             result = agent.repair_safe_code_api(self.entry,['admin'],request['options'],['python'])
             self.assertEqual(result['gatewayRevision'],116)
             self.assertEqual(self.stage.call_count,int(updating))
+            ensure_usage.assert_called_once_with()
+            ensure_usage.reset_mock()
+
+        job = agent.start_job({'op':'safe_code_api_repair','options':{'action':'cleanup'}})
+        self.assertEqual((state/'jobs'/job['jobId']/'gateway_firewall.py').read_bytes(), b'test')
 
     def test_native_probe_refuses_busy_or_unknown_state(self):
         for value in ({'web':True,'busy':True},{'web':True},{'busy':False},None):

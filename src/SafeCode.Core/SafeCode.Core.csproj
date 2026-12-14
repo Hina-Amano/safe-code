@@ -17,4 +17,15 @@
     <EmbeddedResource Include="../../web/gateway.html;../../web/gateway.css;../../web/gateway.js;../../web/gateway-status.js;../../web/gateway-charts.js;../../web/multi-gateway.js;../../web/multi-gateway.css;../../web/user-errors.js"
       LogicalName="SafeCode.Core.PublicApi.web/%(Filename)%(Extension)" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Remove="Remote/usage-plugins.zip" />
+    <EmbeddedResource Include="Remote/usage-plugins.zip" LogicalName="SafeCode.Core.Remote.usage-plugins.zip" />
+  </ItemGroup>
+  <Target Name="PrepareUsagePlugins" BeforeTargets="PrepareForBuild" Condition="!Exists('Remote/usage-plugins.zip')">
+    <PropertyGroup>
+      <PluginPython Condition="'$(OS)' == 'Windows_NT'">python</PluginPython>
+      <PluginPython Condition="'$(PluginPython)' == ''">python3</PluginPython>
+    </PropertyGroup>
+    <Exec Command="$(PluginPython) ../../tools/build_usage_plugins.py" />
+  </Target>
 </Project>

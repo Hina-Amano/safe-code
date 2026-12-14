@@ -291,7 +291,9 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 row.GetProperty("model").GetString()??"",
                 row.GetProperty("input").GetInt64(),row.GetProperty("output").GetInt64(),
                 row.GetProperty("cache_read").GetInt64(),row.GetProperty("cache_write").GetInt64(),
-                row.GetProperty("cost_nanos").GetInt64(),row.GetProperty("unpriced_tokens").GetInt64())).ToArray();
+                row.GetProperty("cost_nanos").GetInt64(),row.GetProperty("unpriced_tokens").GetInt64(),
+                row.TryGetProperty("generated_images",out var images) && images.ValueKind==JsonValueKind.Number
+                    && images.TryGetInt64(out var count) && count>0 ? count : 0)).ToArray();
         var subscription=value.TryGetProperty("subscription",out var plan) && plan.ValueKind==JsonValueKind.Object
             ? plan.Clone() : (JsonElement?)null;
         return new KeyBalance(value.GetProperty("used_nanos").GetInt64(),
@@ -300,10 +302,10 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     }
 
     internal sealed record KeyModelUsage(string Model,long Input,long Output,long CacheRead,long CacheWrite,
-        long CostNanos,long UnpricedTokens)
+        long CostNanos,long UnpricedTokens,long GeneratedImages=0)
     {
         internal bool SameUsage(KeyModelUsage other) => Input == other.Input && Output == other.Output &&
-            CacheRead == other.CacheRead && CacheWrite == other.CacheWrite;
+            CacheRead == other.CacheRead && CacheWrite == other.CacheWrite && GeneratedImages == other.GeneratedImages;
     }
     internal sealed record KeyBalance(long UsedNanos,long? RemainingNanos,IReadOnlyList<KeyModelUsage>? Models)
     {

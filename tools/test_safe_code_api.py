@@ -885,19 +885,22 @@ class SafeCodeApiTest(unittest.TestCase):
             public.manage(dict(request, binding=proof))
         self.assertFalse(public.public_origin)
         public.manage_bound_gateway.assert_not_called()
-        for action in ('binding_save', 'binding_probe'):
+        for action in ('binding_save', 'binding_probe', 'binding_firewall'):
             with self.assertRaises(directory.DirectoryError):
                 directory.check_operation({'action':action, 'binding':proof})
 
     def test_registered_gateway_backfill_and_custom_origin_race(self):
         public, proof = self.binding_server()
+        self.assertNotIn('bindingRegistered', public.manage({'action':'public_status'}))
         folder = self.root/'gateway-directory'
         folder.mkdir()
         (folder/'registered').touch()
         self.assertTrue(public.manage({'action':'public_status'})['bindingOriginMissing'])
         request = {'action':'binding_save','binding':proof}
         self.assertEqual(public.manage(request)['origin'], proof['origin'])
-        self.assertFalse(public.manage({'action':'public_status'}).get('bindingOriginMissing'))
+        status = public.manage({'action':'public_status'})
+        self.assertFalse(status.get('bindingOriginMissing'))
+        self.assertTrue(status['bindingRegistered'])
         self.assertEqual(public.manage(request)['origin'], proof['origin'])
         self.premium.assert_not_called()
         public.manage_bound_gateway.assert_not_called()
@@ -1134,7 +1137,7 @@ class SafeCodeApiTest(unittest.TestCase):
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
               patch.object(agent, 'managed_service') as managed,
-              patch.object(agent, 'install_cloud_usage_plugin') as install_usage,
+              patch.object(agent, 'ensure_cloud_usage_plugins') as install_usage,
               patch.object(agent, 'protect_gateway_programs'),
               patch.object(agent.os, 'access', return_value=True),
               patch.object(agent.os, 'chown'),
@@ -1158,14 +1161,15 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertFalse(app.exists())
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
-            install_usage.assert_not_called()
+            install_usage.assert_called_once_with()
+            install_usage.reset_mock()
             (self.root/'legacy-key-data').write_text('fixture')
             stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
             self.assertNotIn('MemoryMax=', stock)
             cloud_unit.write_text(stock.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n'))
             runner.reset_mock()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
-            install_usage.assert_called_once_with(agent.NODE_ROOT)
+            install_usage.assert_called_once_with()
             self.assertEqual(cloud_unit.read_text(), stock)
             managed.assert_called_once()
             runner.assert_any_call(['systemctl','daemon-reload'], timeout=120)

@@ -1188,7 +1188,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     function readPublicGatewayStatus(){
       return native('safeCodeApi.publicStatus',{},{
-        ms:12000,message:'读取公网网关状态超时。'
+        ms:45000,message:'读取公网网关状态超时。'
       });
     }
     function renderPublicGatewayStatus(status,error=''){
@@ -1632,7 +1632,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           for(const [index,value] of [model.model,tokens.format(count),fee].entries()){
             const cell=document.createElement(index===0?'th':'td');
             if(index===0)cell.scope='row';
-            cell.textContent=value;row.append(cell);
+            cell.textContent=value;
+            if(index===0&&Number.isSafeInteger(model.generatedImages)&&model.generatedImages>0){
+              const info=document.createElement('small');
+              info.textContent=`已出图 ${tokens.format(model.generatedImages)} 张 · 图片未计价`;
+              cell.append(info);
+            }
+            row.append(cell);
           }
           return row;
         });

@@ -51,6 +51,8 @@ API_ONLY_TURN_RUNNING = '上一轮仍在 CloudCLI 中执行。请等待完成后
 BACKGROUND_RUNNING_NOTICE = '后台任务仍在运行，后续进度会在本对话更新'
 DESKTOP_STEER_UNCONFIRMED = 'CloudCLI 尚未确认是否收到这条引导。请先在原会话核对，再决定是否重发。'
 CLOUDCLI_START_TIMEOUT = 120
+CLOUDCLI_DECISION_ACK_TIMEOUT = 120
+CLOUDCLI_SETUP_SECONDS = 30
 CLOUDCLI_HISTORY_LIMIT = 4 * 1024 * 1024
 MESSAGES_PATH = '/v1/messages'
 COUNT_TOKENS_PATH = MESSAGES_PATH + '/count_tokens'
@@ -1896,6 +1898,7 @@ class CloudCliProgress:
         self.plan_candidate = None
         self.deferred_questions = []
         self.awaiting_decision = None
+        self.decision_deadline = None
         self.on_session = None
         self.on_disconnect = None
         self.turn_watch = None
@@ -2506,14 +2509,19 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
     usage = dict.fromkeys(CLOUDCLI_USAGE_FIELDS, 0)
     complete = False
     possible_error = None
-    # Bound an unacknowledged dispatch. After a session is confirmed, the
-    # provider's completion, cancellation or transport failure ends the turn.
-    deadline = time.monotonic() + CLOUDCLI_START_TIMEOUT
-    startup_error = '等待 CloudCLI 确认会话超时，请查看原会话后重试。'
+    startup_deadline = time.monotonic() + CLOUDCLI_START_TIMEOUT
+
+    def confirmation_timeout():
+        if progress.decision_deadline is not None:
+            return CloudCliError('等待 CloudCLI 确认追问答复超时。请先查看原会话的处理结果，再继续对话。',
+                                 409, route_reason='question_ack_timeout')
+        return CloudCliError('等待 CloudCLI 确认会话超时，请查看原会话后重试。', 504)
+
     while True:
+        deadline = progress.decision_deadline if progress.decision_deadline is not None else startup_deadline
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining <= 0:
-            raise CloudCliError(startup_error, 504)
+            raise confirmation_timeout()
         try:
             if isinstance(response, CloudCliSocketEvents):
                 line = response.readline(MAX_REQUEST + 1, deadline)
@@ -2526,9 +2534,9 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         except TimeoutError:
             if deadline is None:
                 raise CloudCliError('读取运行中的 CloudCLI 会话时连接超时。', 504) from None
-            raise CloudCliError(startup_error, 504) from None
+            raise confirmation_timeout() from None
         if deadline is not None and time.monotonic() >= deadline:
-            raise CloudCliError(startup_error, 504)
+            raise confirmation_timeout()
         lines += 1
         total += len(line)
         diagnostic(streamLines=lines, receivedBytes=total)
@@ -2564,7 +2572,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 raise CloudCliError('CloudCLI 更改了当前任务的会话 ID。')
             opened = progress.session is None
             progress.session = candidate
-            deadline = None
+            startup_deadline = None
             if opened:
                 if progress.on_session:
                     progress.on_session(candidate)
@@ -2625,6 +2633,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 raise CloudCliError('桌面答复被接收前，CloudCLI 追问已取消。', 409)
             if kind == 'permission_resolved':
                 progress.awaiting_decision = None
+                progress.decision_deadline = None
         if (progress.native_tools and not progress.output_closed and not progress.awaiting_decision
                 and not complete and kind == 'permission_request'):
             question = CloudCliApproval.read(event, progress.session, progress.native_tools,
@@ -3376,14 +3385,14 @@ class CloudCliBackend:
             return self.model_options
 
     def fetch_model_options(self):
-        return self.web_request('GET', '/api/providers/claude/models', timeout=5)
+        return self.web_request('GET', '/api/providers/claude/models', timeout=CLOUDCLI_SETUP_SECONDS)
 
     def codex_provider_models(self):
-        status = self.web_request('GET', '/api/providers/codex/auth/status', timeout=4)['data']
+        status = self.web_request('GET', '/api/providers/codex/auth/status', timeout=CLOUDCLI_SETUP_SECONDS)['data']
         if (status.get('provider') != 'codex' or status.get('installed') is not True
                 or status.get('authenticated') is not True):
             raise CloudCliError('Codex 尚未就绪。请在 CloudCLI 的 Codex 账户页确认安装和登录状态。', 503)
-        catalog = self.web_request('GET', '/api/providers/codex/models', timeout=4)['data']
+        catalog = self.web_request('GET', '/api/providers/codex/models', timeout=CLOUDCLI_SETUP_SECONDS)['data']
         if catalog['provider'] != 'codex' or not isinstance(catalog['models']['OPTIONS'], list):
             raise ValueError()
         return catalog['models']
@@ -4827,7 +4836,8 @@ class CloudCliBackend:
         connect, websocket_error = cloudcli_websocket()
         try:
             with closing(self.web_socket(connect)) as socket:
-                socket.send(json.dumps({'type': 'chat.subscribe', 'sessions': [{'sessionId': question.session}]}))
+                target = {'sessionId': question.session, 'lastSeq': 2**53 - 1}
+                socket.send(json.dumps({'type': 'chat.subscribe', 'sessions': [target]}))
                 deadline = time.monotonic()+6
                 while time.monotonic() < deadline:
                     raw = socket.recv()
@@ -5201,6 +5211,7 @@ class CloudCliBackend:
                     db.execute('DELETE FROM question_receipts WHERE scope=?', (namespace,))
                 if action is not None:
                     self.question_action(turn.question, action)
+                    turn.progress.decision_deadline = time.monotonic() + CLOUDCLI_DECISION_ACK_TIMEOUT
                 turn.progress.stream = stream
                 turn.progress.resume_turn = None
                 turn.progress.client_detached.clear()
