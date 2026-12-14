@@ -1,5 +1,0 @@
-SafeCode gateway installer protocol 1
-
-This release supports the existing desktop SSH installer, its fixed component list,
-request format and device bridge. If these requirements become incompatible, replace
-this marker with a new protocol version. Keep GATEWAY_REVISION in server.py monotonic.

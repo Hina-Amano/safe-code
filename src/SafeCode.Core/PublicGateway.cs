@@ -303,7 +303,8 @@ public sealed partial class SshSession
     private static async Task<Dictionary<string, string>?> SelectGatewayPackageAsync(bool useBundled, CancellationToken ct)
     {
         var bundled = await LoadGatewayPackageAsync(ct);
-        return useBundled ? bundled : await GatewayRelease.DownloadAsync(bundled, ct);
+        // Older online releases lack the matching SSH setup and bundled usage plugins.
+        return bundled;
     }
 
     private static async Task<Dictionary<string, string>> LoadGatewayPackageAsync(CancellationToken ct)
